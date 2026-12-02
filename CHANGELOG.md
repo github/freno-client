@@ -9,9 +9,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- Randomize throttler retry delays by 50% in either direction by default.
-  Set `jitter: false` to retain fixed delays. Sampled delays count toward the
-  existing maximum wait budget and cumulative wait instrumentation.
+- Grow throttler retry bases geometrically from the configured `wait_seconds`
+  to `max_wait_seconds`. Sample fresh jitter around each base within those
+  same bounds, respecting both defaults and caller overrides. Both
+  behaviors are enabled by default; disable
+  backoff with `backoff: false`, jitter with `jitter: false`, or both to
+  retain fixed delays. Sampled delays count toward the existing maximum wait
+  budget and cumulative wait instrumentation.
+- Limit polling to `max_retries` retry rounds, defaulting to 4 after the
+  initial check. Exhausting this limit raises `RetryLimitExceeded`; the
+  total wait budget can stop polling sooner with `WaitedTooLong`. Both
+  emit `throttler.waited_too_long`, with a `reason` identifying the limit.
+  Retry count, base interval, and wait budget reset for each throttle call.
 
 ## [0.9.0] - 2024-04-18
 

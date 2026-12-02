@@ -35,6 +35,7 @@ module Freno
   class Throttler
     DEFAULT_WAIT_SECONDS = 0.5
     DEFAULT_MAX_WAIT_SECONDS = 10
+    DEFAULT_MAX_RETRIES = 4
     REQUIRED_ARGS = %i[
       client
       app
@@ -52,7 +53,9 @@ module Freno
                   :circuit_breaker,
                   :wait_seconds,
                   :max_wait_seconds,
-                  :jitter
+                  :jitter,
+                  :backoff,
+                  :max_retries
 
     # Initializes a new instance of the throttler
     #
@@ -95,8 +98,14 @@ module Freno
     #  - `:wait_seconds`: A positive float indicating the base delay before
     #     checking again when some of the stores haven't caught up.
     #
-    #  - `:jitter`: Randomize each retry delay between 50% and 150% of
-    #     `wait_seconds`. Defaults to true; set false for fixed delays.
+    #  - `:jitter`: Randomize each delay around its base interval, bounded by
+    #     `wait_seconds` and `max_wait_seconds`. Defaults to true.
+    #
+    #  - `:backoff`: Grow base intervals geometrically from `wait_seconds` to
+    #     `max_wait_seconds` across the allowed retry slots. Defaults to true.
+    #
+    #  - `:max_retries`: The maximum retry rounds after the initial check.
+    #     Defaults to 4. Set 0 to check once without retrying.
     #
     #  - `:max_wait_seconds`: A positive float indicating the maxium number of
     #     seconds the throttler will wait in total for replicas to catch-up
@@ -110,7 +119,9 @@ module Freno
       circuit_breaker: CircuitBreaker::Noop,
       wait_seconds: DEFAULT_WAIT_SECONDS,
       max_wait_seconds: DEFAULT_MAX_WAIT_SECONDS,
-      jitter: true
+      jitter: true,
+      backoff: true,
+      max_retries: DEFAULT_MAX_RETRIES
     )
       @client           = client
       @app              = app
@@ -120,6 +131,8 @@ module Freno
       @wait_seconds     = wait_seconds
       @max_wait_seconds = max_wait_seconds
       @jitter           = jitter
+      @backoff          = backoff
+      @max_retries = max_retries
 
       yield self if block_given?
 
@@ -141,8 +154,11 @@ module Freno
     #
     # With that information it asks freno whether all the stores are ok.
     # In case they are, it executes the given block.
-    # Otherwise, it waits a jittered delay based on `wait_seconds` before
-    # trying again, or exactly `wait_seconds` if jitter is disabled.
+    # Otherwise, it waits before trying again, starting at `wait_seconds`
+    # and backing off with jitter by default. Both can be disabled independently.
+    # The base interval, retry count, and wait budget reset for each call.
+    #
+    # If all `max_retries` retry rounds fail, it raises `RetryLimitExceeded`.
     #
     # If the next delay would exceed the remaining `max_wait_seconds` budget,
     # it raises a `WaitedTooLong` error without sleeping.
@@ -158,8 +174,8 @@ module Freno
     # - "throttler.called" each time this method is called
     # - "throttler.succeeded" when the stores were ok, before yielding the block
     # - "throttler.waited" after sleeping, with the cumulative sampled delays
-    # - "throttler.waited_too_long" when the next retry delay would exceed the
-    #   remaining wait budget, right before raising `WaitedTooLong`
+    # - "throttler.waited_too_long" when the retry limit or wait budget stops
+    #   polling. The `reason` is `:retry_limit` or `:wait_budget`.
     # - "throttler.freno_errored" when there was an error with freno, before
     #   raising `ClientError`.
     # - "throttler.circuit_open" when the circuit breaker does not allow the
@@ -169,6 +185,7 @@ module Freno
       store_names = mapper.call(context)
       instrument(:called, store_names: store_names)
       waited = 0
+      retries = 0
 
       while true
         unless circuit_breaker.allow_request?
@@ -182,14 +199,23 @@ module Freno
           break
         end
 
-        retry_wait_seconds = next_wait_seconds
+        if retries >= max_retries
+          instrument(:waited_too_long, store_names: store_names, waited: waited, max: max_wait_seconds,
+                                       reason: :retry_limit, retries: retries, max_retries: max_retries)
+          circuit_breaker.failure
+          raise RetryLimitExceeded.new(max_retries: max_retries, waited_seconds: waited)
+        end
+
+        retry_wait_seconds = next_wait_seconds(retries)
         if waited + retry_wait_seconds > max_wait_seconds
-          instrument(:waited_too_long, store_names: store_names, waited: waited, max: max_wait_seconds)
+          instrument(:waited_too_long, store_names: store_names, waited: waited, max: max_wait_seconds,
+                                       reason: :wait_budget, retries: retries, max_retries: max_retries)
           circuit_breaker.failure
           raise WaitedTooLong.new(waited_seconds: waited, max_wait_seconds: max_wait_seconds)
         else
           wait(retry_wait_seconds)
           waited += retry_wait_seconds
+          retries += 1
           instrument(:waited, store_names: store_names, waited: waited, max: max_wait_seconds)
         end
       end
@@ -206,10 +232,16 @@ module Freno
         errors << "#{argument} must be provided" unless send(argument)
       end
 
-      unless max_wait_seconds > wait_seconds
+      valid_wait = positive_finite_number?(wait_seconds)
+      valid_max = positive_finite_number?(max_wait_seconds)
+      errors << "wait_seconds must be a positive finite number" unless valid_wait
+      errors << "max_wait_seconds must be a positive finite number" unless valid_max
+      if valid_wait && valid_max && max_wait_seconds <= wait_seconds
         errors << "max_wait_seconds (#{max_wait_seconds}) has to be greather than wait_seconds (#{wait_seconds})"
       end
       errors << "jitter must be true or false" unless [true, false].include?(jitter)
+      errors << "backoff must be true or false" unless [true, false].include?(backoff)
+      errors << "max_retries must be a non-negative integer" unless max_retries.is_a?(Integer) && max_retries >= 0
 
       raise ArgumentError, errors.join("\n") if errors.any?
     end
@@ -224,8 +256,26 @@ module Freno
       raise ClientError, error
     end
 
-    def next_wait_seconds
-      jitter ? wait_seconds * (0.5 + rand) : wait_seconds
+    def positive_finite_number?(value)
+      value.is_a?(Numeric) && value.real? && value.finite? && value.positive?
+    end
+
+    def base_wait_seconds(retries)
+      return wait_seconds unless backoff && max_retries > 1 && retries.positive?
+      return max_wait_seconds if retries == max_retries - 1
+
+      progress = retries.fdiv(max_retries - 1)
+      interval = Math.exp(((1 - progress) * Math.log(wait_seconds)) + (progress * Math.log(max_wait_seconds)))
+      interval.clamp(wait_seconds, max_wait_seconds)
+    end
+
+    def next_wait_seconds(retries)
+      base = base_wait_seconds(retries)
+      return base unless jitter
+
+      minimum = [wait_seconds, base * 0.5].max
+      maximum = [max_wait_seconds, base * 1.5].min
+      minimum + (rand * (maximum - minimum))
     end
 
     def wait(seconds)

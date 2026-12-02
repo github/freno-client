@@ -15,6 +15,13 @@ module Freno
       end
     end
 
+    # Raised if all allowed retry rounds were rejected.
+    class RetryLimitExceeded < Error
+      def initialize(max_retries:, waited_seconds:)
+        super("Retry limit of #{max_retries} reached after waiting #{waited_seconds} seconds")
+      end
+    end
+
     # Raised if the circuit breaker is open and didn't allow latest request
     class CircuitOpen < Error; end
 
