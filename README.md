@@ -209,7 +209,8 @@ module Freno
                     instrumenter: Instrumenter::Noop,
                     circuit_breaker: CircuitBreaker::Noop,
                     wait_seconds: DEFAULT_WAIT_SECONDS,
-                    max_wait_seconds: DEFAULT_MAX_WAIT_SECONDS)
+                    max_wait_seconds: DEFAULT_MAX_WAIT_SECONDS,
+                    jitter: true)
 
 
       @client           = client
@@ -219,6 +220,7 @@ module Freno
       @circuit_breaker  = circuit_breaker
       @wait_seconds     = wait_seconds
       @max_wait_seconds = max_wait_seconds
+      @jitter           = jitter
 
       yield self if block_given?
 
@@ -233,10 +235,27 @@ end
 A Throttler instance will make calls to freno on behalf of the given `app`,
 using the given `client` (an instance of `Freno::Client`).
 
-You optionally provide the time you want the throttler to sleep in case the check to freno fails, this is `wait_seconds`.
+`wait_seconds` sets the base delay after a failed check. By default, each retry
+randomly waits between 50% and 150% of that interval, so workers are less likely
+to retry together. For example, `wait_seconds: 1` produces delays from 0.5 to
+1.5 seconds. The first check is still immediate.
+
+Set `jitter: false` to retain fixed retry delays:
+
+```ruby
+throttler = Freno::Throttler.new(client: client, app: :my_app, jitter: false)
+```
 
 If replication lags badly, you can control until when you want to keep sleeping
-and retrying the check by setting `max_wait_seconds`. When that times out, the throttle will raise a `Freno::Throttler::WaitedTooLong` error.
+and retrying the check by setting `max_wait_seconds`. Each sampled delay counts
+toward that budget and the cumulative `waited` instrumentation. If the next delay
+would exceed the remaining budget, the throttler raises
+`Freno::Throttler::WaitedTooLong` without sleeping again. As before, this budget
+covers retry sleeps, not time spent making HTTP requests.
+
+Jitter does not retry transport errors, change Freno's admission decisions, or
+limit concurrent writes. Applications still need shared rate and concurrency
+limits to control how much work resumes.
 
 #### Instrumenting the throttler
 

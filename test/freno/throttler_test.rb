@@ -10,6 +10,11 @@ class FrenoThrottlerTest < ThrottlerTest
     assert_includes ex.message, "app must be provided"
     assert_includes ex.message, "client must be provided"
     assert_includes ex.message, "max_wait_seconds (0.5) has to be greather than wait_seconds (1)"
+
+    ex = assert_raises(ArgumentError) do
+      Freno::Throttler.new(client: sample_client, app: :github, jitter: "false")
+    end
+    assert_includes ex.message, "jitter must be true or false"
   end
 
   def test_using_the_default_identity_mapper
@@ -21,6 +26,8 @@ class FrenoThrottlerTest < ThrottlerTest
       .returns(true)
 
     throttler = Freno::Throttler.new(client: stub, app: :github)
+    throttler.expects(:rand).never
+    throttler.expects(:sleep).never
 
     throttler.throttle(:mysqla) do
       block_called = true
@@ -76,7 +83,7 @@ class FrenoThrottlerTest < ThrottlerTest
     assert_equal 0, throttler.instrumenter.count("throttler.circuit_open")
   end
 
-  def test_sleeps_when_a_check_fails_and_then_calls_the_block
+  def test_can_disable_jitter_and_use_fixed_retry_delays
     block_called = false
 
     stub = sample_client
@@ -89,8 +96,10 @@ class FrenoThrottlerTest < ThrottlerTest
       t.app = :github
       t.mapper = ->(_context) { [:mysqla] }
       t.instrumenter = MemoryInstrumenter.new
+      t.jitter = false
     end
-    throttler.expects(:wait).once
+    throttler.expects(:rand).never
+    throttler.expects(:sleep).with(0.5).once
 
     throttler.throttle do
       block_called = true
@@ -115,6 +124,73 @@ class FrenoThrottlerTest < ThrottlerTest
     assert_equal 0, throttler.instrumenter.count("throttler.circuit_open")
   end
 
+  def test_jitters_each_retry_and_records_the_sampled_waits
+    client = sample_client
+    client.expects(:check?).times(3).returns(false).then.returns(false).then.returns(true)
+    throttler = Freno::Throttler.new(
+      client: client,
+      app: :github,
+      wait_seconds: 2,
+      instrumenter: MemoryInstrumenter.new
+    )
+    throttler.expects(:rand).twice.returns(0.0).then.returns(0.75)
+    throttler.expects(:sleep).with(1.0).once
+    throttler.expects(:sleep).with(2.5).once
+
+    result = throttler.throttle(:mysqla) { :written }
+
+    assert_equal :written, result
+    waits = throttler.instrumenter.events_for("throttler.waited").map { |event| event[:waited] }
+
+    assert_equal [1.0, 3.5], waits
+    assert_in_delta 3.5, throttler.instrumenter.events_for("throttler.succeeded").first[:waited]
+  end
+
+  def test_does_not_sleep_when_the_sampled_delay_would_exceed_the_budget
+    client = sample_client
+    client.expects(:check?).twice.returns(false)
+    circuit_breaker = mock
+    circuit_breaker.stubs(:allow_request?).returns(true)
+    circuit_breaker.expects(:failure).once
+    throttler = Freno::Throttler.new(
+      client: client,
+      app: :github,
+      wait_seconds: 1,
+      max_wait_seconds: 2,
+      circuit_breaker: circuit_breaker,
+      instrumenter: MemoryInstrumenter.new
+    )
+    throttler.stubs(:rand).returns(0.75)
+    throttler.expects(:sleep).with(1.25).once
+
+    assert_raises(Freno::Throttler::WaitedTooLong) do
+      throttler.throttle(:mysqla) { flunk "throttled block should not run" }
+    end
+
+    assert_in_delta 1.25, throttler.instrumenter.events_for("throttler.waited_too_long").first[:waited]
+    assert_equal 1, throttler.instrumenter.count("throttler.waited")
+  end
+
+  def test_shorter_jittered_delays_allow_retries_up_to_the_budget
+    client = sample_client
+    client.expects(:check?).times(6).returns(false)
+    throttler = Freno::Throttler.new(
+      client: client,
+      app: :github,
+      wait_seconds: 2,
+      max_wait_seconds: 5,
+      instrumenter: MemoryInstrumenter.new
+    )
+    throttler.stubs(:rand).returns(0.0)
+    throttler.expects(:sleep).with(1.0).times(5)
+
+    assert_raises(Freno::Throttler::WaitedTooLong) do
+      throttler.throttle(:mysqla) { flunk "throttled block should not run" }
+    end
+
+    assert_in_delta 5.0, throttler.instrumenter.events_for("throttler.waited_too_long").first[:waited]
+  end
+
   def test_raises_waited_too_long_if_freno_checks_failed_consistenly
     block_called = false
 
@@ -130,6 +206,7 @@ class FrenoThrottlerTest < ThrottlerTest
       t.instrumenter = MemoryInstrumenter.new
       t.wait_seconds = 1
       t.max_wait_seconds = 3
+      t.jitter = false
     end
 
     throttler.expects(:wait).times(3)
@@ -294,7 +371,8 @@ class FrenoThrottlerTest < ThrottlerTest
       client: client,
       app: :github,
       wait_seconds: 1,
-      max_wait_seconds: 3
+      max_wait_seconds: 3,
+      jitter: false
     )
 
     # We expect to check four times with three
@@ -333,7 +411,8 @@ class FrenoThrottlerTest < ThrottlerTest
       client: client,
       app: :github,
       wait_seconds: 2,
-      max_wait_seconds: 5
+      max_wait_seconds: 5,
+      jitter: false
     )
 
     # We expect to check four times with three

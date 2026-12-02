@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Randomize throttler retry delays by 50% in either direction by default.
+  Set `jitter: false` to retain fixed delays. Sampled delays count toward the
+  existing maximum wait budget and cumulative wait instrumentation.
+
 ## [0.9.0] - 2024-04-18
 
 ### Added
