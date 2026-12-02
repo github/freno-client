@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-02
+
 ### Changed
 
 - Grow throttler retry bases geometrically from the configured `wait_seconds`
@@ -132,7 +134,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Initial import
 - Change ownership and contact information to GitHub
 
-[unreleased]: https://github.com/github/freno-client/compare/v0.9.0...HEAD
+[unreleased]: https://github.com/github/freno-client/compare/v0.10.0...HEAD
+[0.10.0]: https://github.com/github/freno-client/compare/v0.9.0...v0.10.0
 [0.9.0]: https://github.com/github/freno-client/compare/v0.8.3...v0.9.0
 [0.8.3]: https://github.com/github/freno-client/compare/v0.8.2...v0.8.3
 [0.8.2]: https://github.com/github/freno-client/compare/v0.8.1...v0.8.2
