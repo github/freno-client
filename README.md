@@ -202,6 +202,7 @@ module Freno
 
     DEFAULT_WAIT_SECONDS = 0.5
     DEFAULT_MAX_WAIT_SECONDS = 10
+    DEFAULT_MAX_RETRIES = 4
 
     def initialize(client: nil,
                     app: nil,
@@ -209,7 +210,10 @@ module Freno
                     instrumenter: Instrumenter::Noop,
                     circuit_breaker: CircuitBreaker::Noop,
                     wait_seconds: DEFAULT_WAIT_SECONDS,
-                    max_wait_seconds: DEFAULT_MAX_WAIT_SECONDS)
+                    max_wait_seconds: DEFAULT_MAX_WAIT_SECONDS,
+                    jitter: true,
+                    backoff: true,
+                    max_retries: DEFAULT_MAX_RETRIES)
 
 
       @client           = client
@@ -219,6 +223,9 @@ module Freno
       @circuit_breaker  = circuit_breaker
       @wait_seconds     = wait_seconds
       @max_wait_seconds = max_wait_seconds
+      @jitter           = jitter
+      @backoff          = backoff
+      @max_retries      = max_retries
 
       yield self if block_given?
 
@@ -233,10 +240,78 @@ end
 A Throttler instance will make calls to freno on behalf of the given `app`,
 using the given `client` (an instance of `Freno::Client`).
 
-You optionally provide the time you want the throttler to sleep in case the check to freno fails, this is `wait_seconds`.
+`wait_seconds` is the minimum retry delay. `max_wait_seconds` is both the
+upper bound for an individual delay and the total sleep budget. Both must
+be positive finite numbers, with `max_wait_seconds` greater than
+`wait_seconds`. Defaults are 0.5 and 10 seconds; caller overrides are used
+directly, not replaced with fixed caps.
+
+Backoff grows the base intervals geometrically from `wait_seconds` to
+`max_wait_seconds` across the allowed retry slots. With four retries and
+the defaults, the bases are approximately 0.5, 1.357, 3.684, and 10 seconds.
+With a caller's 1-second minimum and 30-second budget, they become
+approximately 1, 3.107, 9.655, and 30 seconds. With one retry, only the initial
+base interval is used.
+
+`max_retries` defaults to 4: at most four retry rounds after the initial
+immediate check, or five rounds total. If the last allowed round succeeds,
+the protected block still runs. If it fails, the throttler raises
+`Freno::Throttler::RetryLimitExceeded`, even when wait budget remains.
+Set `max_retries: 0` to check once without sleeping. The limit must be a
+non-negative integer.
+
+For every retry, jitter samples a fresh delay from the interval between
+50% and 150% of that retry's base, restricted to the configured minimum and
+maximum. Default delays therefore never fall below 0.5 seconds or exceed
+10 seconds; the 1/30 override stays between 1 and 30 seconds. Sampling within
+the restricted interval avoids grouping out-of-range draws at the bounds.
+The first check is still immediate.
+
+Set `backoff: false` for constant base intervals with jitter, or `jitter: false`
+for backoff without randomization. Disable both to retain fixed retry delays:
+
+```ruby
+throttler = Freno::Throttler.new(client: client, app: :my_app, backoff: false, jitter: false)
+```
+
+The retry-count and total-wait limits still apply when backoff and jitter
+are disabled.
 
 If replication lags badly, you can control until when you want to keep sleeping
-and retrying the check by setting `max_wait_seconds`. When that times out, the throttle will raise a `Freno::Throttler::WaitedTooLong` error.
+and retrying the check by setting `max_wait_seconds`. Each sampled delay counts
+toward that budget and the cumulative `waited` instrumentation. If the next delay
+would exceed the remaining budget, the throttler raises
+`Freno::Throttler::WaitedTooLong` without sleeping again. As before, this budget
+covers retry sleeps, not time spent making HTTP requests.
+
+Backoff, retry count, and wait budget reset for each `throttle` call.
+The upper bound is not a guaranteed final sleep. Earlier waits consume the
+total budget, so a final delay equal to that budget cannot fit after earlier
+positive waits. For example, with jitter disabled the default first three
+delays total about 5.54 seconds; the next 10-second delay does not fit.
+Jitter can change how many retries fit, but never allows more than
+`max_retries`. Checking stops immediately if Freno allows the operation.
+
+When either limit stops polling, the protected block does not run. Neither
+`RetryLimitExceeded` nor `WaitedTooLong` itself closes HTTP or database
+connections. Both inherit from `Freno::Throttler::Error`. A caller that catches
+the error and retries can start another cycle with fresh limits.
+
+Both limits emit `throttler.waited_too_long`, preserving existing terminal
+failure instrumentation. Its payload includes `reason: :retry_limit` or
+`reason: :wait_budget`, the completed `retries`, and `max_retries`, alongside
+the cumulative `waited` and total budget `max`. Existing timeout counters
+that consume this event will also count retry-limit failures.
+
+Neither backoff nor jitter retries transport errors, changes Freno's admission
+decisions, or limits concurrent writes. Transport errors still raise
+`ClientError` immediately; separate transport and application retry loops are
+unaffected. Applications still need shared rate and concurrency limits to
+control how much work resumes.
+
+The retry cap counts polling rounds, not individual HTTP requests or TCP
+connections. A round can check multiple stores. It does not cap adapter-level
+transport retries or retries made by an application or job framework.
 
 #### Instrumenting the throttler
 

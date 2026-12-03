@@ -2,6 +2,6 @@
 
 module Freno
   class Client
-    VERSION = Gem::Version.new("0.9.0")
+    VERSION = Gem::Version.new("0.10.0")
   end
 end
